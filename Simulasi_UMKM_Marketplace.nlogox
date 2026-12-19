@@ -1,0 +1,2426 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.3" snapToGrid="true">
+  <code><![CDATA[;; Model difusi adopsi marketplace oleh UMKM
+;; Skenario 1 dan 2 berjalan seperti semula selama cost-shock = 0,
+;; support-discount = 0, dan switch exit-rule-on? dimatikan.
+
+turtles-own [
+  readiness
+  social-influence
+  perceived-benefit
+  perceived-cost
+  adoption-score
+  adopted?
+  interaction-count
+  skepticism
+  adoption-fatigue
+  personal-threshold
+  eligible?          ;; layak menerima potongan biaya layanan (skenario 3)
+  dissatisfaction    ;; ketidakpuasan yang menumpuk setelah adopsi (skenario 3)
+  exited?            ;; sudah berhenti dan belum kembali (skenario 3)
+]
+
+globals [
+  total-adopted
+  total-bimbang
+  total-belum-adopsi
+  total-keluar       ;; jumlah UMKM yang sedang berstatus keluar
+  exit-events        ;; jumlah kejadian berhenti sejak tick 0
+  adoption-rate
+  avg-readiness
+  avg-social-influence
+  avg-benefit
+  avg-cost
+  fee-increase-now   ;; tambahan biaya platform yang sedang berlaku
+  support-on?        ;; potongan biaya layanan sudah berlaku
+  enable-logging
+  log-interval
+  run-id
+]
+
+to setup
+  clear-all
+  random-seed seed
+
+  ;; berkas log hanya ditulis saat model dijalankan manual, bukan lewat BehaviorSpace
+  set enable-logging (behaviorspace-run-number = 0)
+  set log-interval 1
+  set fee-increase-now 0
+  set support-on? false
+  set exit-events 0
+
+  ;; run-id otomatis naik tiap setup
+  ifelse behaviorspace-run-number > 0 [
+    set run-id behaviorspace-run-number
+  ][
+    ifelse not file-exists? "simulasi_log.csv" [
+      set run-id 1
+    ][
+      set run-id (count-runs + 1)
+    ]
+  ]
+
+  create-turtles num-umkm [
+    setxy random-xcor random-ycor
+    set readiness         clamp (initial-readiness + random-float 0.2 - 0.1)
+    set social-influence  clamp (initial-social-influence + random-float 0.2 - 0.1)
+    set perceived-benefit clamp (initial-perceived-benefit + random-float 0.2 - 0.1)
+    set perceived-cost    clamp (initial-perceived-cost + random-float 0.2 - 0.1)
+    set skepticism         random-float 1.0
+    set personal-threshold clamp (adoption-threshold + skepticism * 0.3)
+    set adoption-fatigue   0
+    set adopted?           false
+    set interaction-count  0
+    set eligible?          false
+    set dissatisfaction    0
+    set exited?            false
+    update-adoption-score
+    update-color
+  ]
+
+  let seed-count round (num-umkm * (initial-adopter-pct / 100))
+  ask n-of seed-count turtles [
+    set adopted?           true
+    set readiness          clamp (0.7 + random-float 0.3)
+    set perceived-benefit  clamp (0.7 + random-float 0.3)
+    set perceived-cost     clamp (random-float 0.3)
+    set skepticism         random-float 0.3
+    set personal-threshold clamp (adoption-threshold + skepticism * 0.3)
+    update-adoption-score
+    update-color
+  ]
+
+  update-globals
+  if enable-logging [ setup-log-file ]
+  reset-ticks
+end
+
+to go
+  if ticks >= max-ticks [
+    if enable-logging [ do-logging ]
+    stop
+  ]
+
+  update-external-conditions
+
+  ask turtles [
+    move-umkm
+    interact-with-nearby
+    update-adoption-score
+    if exit-rule-on? [ check-exit ]
+    check-adoption
+    update-color
+  ]
+
+  update-globals
+  if enable-logging and (ticks mod log-interval = 0) [ do-logging ]
+  tick
+end
+
+;; ---------- kondisi luar (skenario 3) ----------
+
+to update-external-conditions
+  ;; kenaikan biaya platform berlaku mulai shock-tick
+  set fee-increase-now ifelse-value (cost-shock > 0 and ticks >= shock-tick) [ cost-shock ] [ 0 ]
+
+  ;; potongan biaya layanan berlaku mulai support-tick, hanya untuk sebagian UMKM
+  if support-discount > 0 and not support-on? and ticks >= support-tick [
+    set support-on? true
+    ask turtles [ set eligible? false ]
+    ask n-of (round (eligible-share * count turtles)) turtles [ set eligible? true ]
+  ]
+end
+
+;; biaya yang dirasakan UMKM, termasuk tambahan biaya platform dan potongannya
+to-report effective-cost
+  let extra fee-increase-now
+  if support-on? and eligible? [ set extra extra * (1 - support-discount) ]
+  report clamp (perceived-cost + extra)
+end
+
+;; ---------- penilaian UMKM ----------
+
+to-report base-evaluation
+  report (readiness         * 0.30)
+       + (social-influence  * 0.25)
+       + (perceived-benefit * 0.30)
+       - (effective-cost    * 0.15)
+end
+
+to update-adoption-score
+  set adoption-score max list 0 (base-evaluation * (1 - skepticism * 0.4) - adoption-fatigue * 0.15)
+end
+
+;; penilaian pengalaman memakai marketplace, tanpa kelelahan adopsi
+to-report experience-score
+  report max list 0 (base-evaluation * (1 - skepticism * 0.4))
+end
+
+to check-adoption
+  if not adopted? [
+    let score-now ifelse-value exited? [ experience-score ] [ adoption-score ]
+    if score-now >= personal-threshold [
+      set adopted? true
+      set exited? false
+    ]
+  ]
+end
+
+;; aturan keluar (skenario 3)
+to check-exit
+  if adopted? [
+    ifelse experience-score < personal-threshold [
+      set dissatisfaction dissatisfaction + dissatisfaction-rate
+    ][
+      set dissatisfaction max list 0 (dissatisfaction - dissatisfaction-rate)
+    ]
+    if dissatisfaction-limit > 0 and dissatisfaction >= dissatisfaction-limit [
+      set adopted?        false
+      set exited?         true
+      set dissatisfaction 0
+      set exit-events     exit-events + 1
+    ]
+  ]
+end
+
+;; ---------- gerak dan interaksi ----------
+
+to move-umkm
+  rt random 60 - 30
+  fd agent-speed
+end
+
+to interact-with-nearby
+  let nearby-umkm other turtles in-radius interaction-radius
+  if any? nearby-umkm [
+    let partner one-of nearby-umkm
+
+    let si-diff ([social-influence] of partner - social-influence)
+    if si-diff > 0 [
+      set social-influence clamp (social-influence + si-diff * influence-rate * (1 - skepticism * 0.7))
+    ]
+
+    let readiness-boost ([social-influence] of partner * influence-rate * 0.5)
+                      + ([perceived-benefit] of partner * influence-rate * 0.3)
+    set readiness clamp (readiness + readiness-boost * (1 - skepticism * 0.4))
+
+    let benefit-diff ([perceived-benefit] of partner - perceived-benefit)
+    if benefit-diff > 0 [
+      set perceived-benefit clamp (perceived-benefit + benefit-diff * influence-rate * 0.7)
+    ]
+    if [adopted?] of partner [
+      set perceived-benefit clamp (perceived-benefit + 0.03)
+      set readiness         clamp (readiness + 0.02)
+      set adoption-fatigue  adoption-fatigue + 0.02
+    ]
+
+    let cost-diff (perceived-cost - [perceived-cost] of partner)
+    if cost-diff > 0 [
+      set perceived-cost clamp (perceived-cost - cost-diff * influence-rate * 0.5)
+    ]
+    if [adopted?] of partner [
+      set perceived-cost clamp (perceived-cost - 0.02)
+    ]
+
+    if [perceived-cost] of partner > perceived-cost and skepticism > 0.6 [
+      set perceived-cost clamp (perceived-cost + 0.01 * skepticism)
+    ]
+
+    set interaction-count interaction-count + 1
+    update-adoption-score
+  ]
+end
+
+;; ---------- tampilan dan statistik ----------
+
+to-report agent-status-label
+  ifelse adopted? [ report "Adopsi" ][
+    ifelse adoption-score >= (personal-threshold * 0.6) [ report "Bimbang" ][ report "Belum Adopsi" ]
+  ]
+end
+
+to update-color
+  ifelse adopted? [
+    set color green
+    set shape "person"
+    set size 1.3
+  ][
+    ifelse adoption-score >= (personal-threshold * 0.6) [
+      set color orange
+      set shape "person"
+      set size 1
+    ][
+      set color red
+      set shape "person"
+      set size 1
+    ]
+  ]
+end
+
+to update-globals
+  set total-adopted        count turtles with [adopted?]
+  set total-bimbang        count turtles with [not adopted? and adoption-score >= (personal-threshold * 0.6)]
+  set total-belum-adopsi   count turtles with [not adopted? and adoption-score < (personal-threshold * 0.6)]
+  set total-keluar         count turtles with [exited?]
+  set adoption-rate        (total-adopted / num-umkm) * 100
+  set avg-readiness        mean [readiness] of turtles
+  set avg-social-influence mean [social-influence] of turtles
+  set avg-benefit          mean [perceived-benefit] of turtles
+  set avg-cost             mean [perceived-cost] of turtles
+end
+
+to-report clamp [val]
+  report max list 0 (min list 1 val)
+end
+
+to-report get-adoption-rate        report adoption-rate              end
+to-report get-avg-readiness        report avg-readiness * 100        end
+to-report get-avg-social-influence report avg-social-influence * 100 end
+to-report get-avg-benefit          report avg-benefit * 100          end
+to-report get-avg-cost             report avg-cost * 100             end
+to-report count-adopted            report total-adopted              end
+to-report count-bimbang            report total-bimbang              end
+to-report count-belum-adopsi       report total-belum-adopsi         end
+to-report count-keluar             report total-keluar               end
+
+to reset-stats
+  ask turtles [ set interaction-count 0 ]
+  update-globals
+end
+
+;; ---------- berkas log (hanya untuk jalan manual) ----------
+
+to do-logging
+  log-tick
+end
+
+to flush-logs
+  if enable-logging [ do-logging ]
+end
+
+to-report csv-join [items]
+  report reduce [ [a b] -> (word a "," b) ] (map [ x -> (word x) ] items)
+end
+
+to setup-log-file
+  ifelse not file-exists? "simulasi_log.csv" [
+    file-open "simulasi_log.csv"
+    file-print "run_id,tipe,tick,who,readiness,social_influence,perceived_benefit,perceived_cost,skepticism,personal_threshold,adoption_fatigue,interaction_count,adoption_score,adopted,status,xcor,ycor,num_umkm,total_adopted,total_bimbang,total_belum_adopsi,adoption_rate_pct,avg_readiness,avg_social_influence,avg_perceived_benefit,avg_perceived_cost,avg_adoption_score,eligible,dissatisfaction,exited,total_keluar,exit_events,fee_increase"
+    file-close
+  ] [ ]
+end
+
+to log-tick
+  let avg-score mean [adoption-score] of turtles
+
+  file-open "simulasi_log.csv"
+
+  ask turtles [
+    file-print csv-join (list
+      run-id "AGEN" ticks who
+      precision readiness 4 precision social-influence 4
+      precision perceived-benefit 4 precision perceived-cost 4
+      precision skepticism 4 precision personal-threshold 4
+      precision adoption-fatigue 4 interaction-count
+      precision adoption-score 4 adopted? agent-status-label
+      precision xcor 2 precision ycor 2
+      "" "" "" "" "" "" "" "" "" ""
+      eligible? precision dissatisfaction 4 exited?
+      "" "" ""
+    )
+  ]
+
+  file-print csv-join (list
+    run-id "GLOBAL" ticks
+    "" "" "" "" "" "" "" "" "" "" "" "" "" ""
+    num-umkm total-adopted total-bimbang total-belum-adopsi
+    precision adoption-rate 2
+    precision avg-readiness 4 precision avg-social-influence 4
+    precision avg-benefit 4 precision avg-cost 4 precision avg-score 4
+    "" "" ""
+    total-keluar exit-events precision fee-increase-now 4
+  )
+
+  file-close
+end
+
+to-report count-runs
+  let max-run 0
+  file-open "simulasi_log.csv"
+  while [ not file-at-end? ] [
+    let baris file-read-line
+    if length baris > 0 [
+      let koma position "," baris
+      if koma != false [
+        let id-str substring baris 0 koma
+        if id-str != "run_id" [
+          carefully [
+            let id read-from-string id-str
+            if is-number? id and id > max-run [ set max-run id ]
+          ] [ ]
+        ]
+      ]
+    ]
+  ]
+  file-close
+  report max-run
+end
+]]></code>
+  <widgets>
+    <view x="445" wrappingAllowedX="true" y="10" frameRate="30.0" minPycor="-16" height="433" showTickCounter="true" patchSize="13.0" fontSize="10" wrappingAllowedY="true" width="433" tickCounterLabel="ticks" maxPycor="16" updateMode="1" maxPxcor="16" minPxcor="-16"></view>
+    <button x="10" y="10" height="45" disableUntilTicks="false" forever="false" kind="Observer" width="130" display="setup">setup</button>
+    <button x="150" y="10" height="45" disableUntilTicks="true" forever="true" kind="Observer" width="130" display="go">go</button>
+    <button x="290" y="10" height="45" disableUntilTicks="true" forever="false" kind="Observer" width="140" display="go sekali">go</button>
+    <note x="10" y="64" backgroundDark="0" fontSize="12" width="205" markdown="false" height="20" textColorDark="-1" textColorLight="-16777216" backgroundLight="0">Populasi dan persepsi awal</note>
+    <slider x="10" step="1.0" y="88" max="500.0" width="205" display="num-umkm" height="50" min="0.0" direction="Horizontal" default="100.0" variable="num-umkm" units="UMKM"></slider>
+    <slider x="10" step="1.0" y="143" max="100.0" width="205" display="initial-adopter-pct" height="50" min="0.0" direction="Horizontal" default="10.0" variable="initial-adopter-pct" units="%"></slider>
+    <slider x="10" step="0.05" y="198" max="1.0" width="205" display="initial-readiness" height="50" min="0.0" direction="Horizontal" default="0.6" variable="initial-readiness"></slider>
+    <slider x="10" step="0.05" y="253" max="1.0" width="205" display="initial-social-influence" height="50" min="0.0" direction="Horizontal" default="0.9" variable="initial-social-influence"></slider>
+    <slider x="10" step="0.05" y="308" max="1.0" width="205" display="initial-perceived-benefit" height="50" min="0.0" direction="Horizontal" default="0.5" variable="initial-perceived-benefit"></slider>
+    <slider x="10" step="0.05" y="363" max="1.0" width="205" display="initial-perceived-cost" height="50" min="0.0" direction="Horizontal" default="0.4" variable="initial-perceived-cost"></slider>
+    <slider x="10" step="0.05" y="418" max="1.0" width="205" display="adoption-threshold" height="50" min="0.0" direction="Horizontal" default="0.6" variable="adoption-threshold"></slider>
+    <note x="10" y="476" backgroundDark="0" fontSize="12" width="205" markdown="false" height="20" textColorDark="-1" textColorLight="-16777216" backgroundLight="0">Interaksi dan waktu</note>
+    <slider x="10" step="0.1" y="500" max="5.0" width="205" display="agent-speed" height="50" min="0.0" direction="Horizontal" default="0.5" variable="agent-speed"></slider>
+    <slider x="10" step="1.0" y="555" max="20.0" width="205" display="interaction-radius" height="50" min="0.0" direction="Horizontal" default="6.0" variable="interaction-radius" units="patch"></slider>
+    <slider x="10" step="0.05" y="610" max="1.0" width="205" display="influence-rate" height="50" min="0.0" direction="Horizontal" default="0.8" variable="influence-rate"></slider>
+    <slider x="10" step="1.0" y="665" max="1000.0" width="205" display="max-ticks" height="50" min="0.0" direction="Horizontal" default="180.0" variable="max-ticks" units="hari"></slider>
+    <note x="225" y="64" backgroundDark="0" fontSize="12" width="205" markdown="false" height="20" textColorDark="-1" textColorLight="-16777216" backgroundLight="0">Kenaikan biaya dan kebijakan</note>
+    <slider x="225" step="0.05" y="88" max="1.0" width="205" display="cost-shock" height="50" min="0.0" direction="Horizontal" default="0.0" variable="cost-shock"></slider>
+    <slider x="225" step="1.0" y="143" max="180.0" width="205" display="shock-tick" height="50" min="0.0" direction="Horizontal" default="0.0" variable="shock-tick" units="hari"></slider>
+    <slider x="225" step="0.05" y="198" max="1.0" width="205" display="support-discount" height="50" min="0.0" direction="Horizontal" default="0.0" variable="support-discount"></slider>
+    <slider x="225" step="1.0" y="253" max="180.0" width="205" display="support-tick" height="50" min="0.0" direction="Horizontal" default="0.0" variable="support-tick" units="hari"></slider>
+    <slider x="225" step="0.05" y="308" max="1.0" width="205" display="eligible-share" height="50" min="0.0" direction="Horizontal" default="0.0" variable="eligible-share"></slider>
+    <switch x="225" y="363" height="40" on="false" variable="exit-rule-on?" width="205" display="exit-rule-on?"></switch>
+    <slider x="225" step="0.005" y="408" max="0.2" width="205" display="dissatisfaction-rate" height="50" min="0.0" direction="Horizontal" default="0.0" variable="dissatisfaction-rate"></slider>
+    <slider x="225" step="0.1" y="463" max="5.0" width="205" display="dissatisfaction-limit" height="50" min="0.0" direction="Horizontal" default="0.0" variable="dissatisfaction-limit"></slider>
+    <note x="225" y="523" backgroundDark="0" fontSize="11" width="205" markdown="false" height="78" textColorDark="-1" textColorLight="-16777216" backgroundLight="0">Untuk skenario pertama dan kedua, biarkan cost-shock 0, support-discount 0, dan sakelar exit-rule-on? mati.</note>
+    <monitor x="445" precision="0" y="453" height="60" fontSize="11" width="105" display="Sudah adopsi">total-adopted</monitor>
+    <monitor x="552" precision="0" y="453" height="60" fontSize="11" width="105" display="Bimbang">total-bimbang</monitor>
+    <monitor x="659" precision="0" y="453" height="60" fontSize="11" width="105" display="Belum adopsi">total-belum-adopsi</monitor>
+    <monitor x="766" precision="0" y="453" height="60" fontSize="11" width="105" display="Sedang berhenti">total-keluar</monitor>
+    <monitor x="445" precision="1" y="508" height="60" fontSize="11" width="105" display="Tingkat adopsi %">adoption-rate</monitor>
+    <monitor x="552" precision="0" y="508" height="60" fontSize="11" width="105" display="Total berhenti">exit-events</monitor>
+    <monitor x="659" precision="2" y="508" height="60" fontSize="11" width="105" display="Tambahan biaya">fee-increase-now</monitor>
+    <monitor x="766" precision="0" y="508" height="60" fontSize="11" width="105" display="Potongan aktif">support-on?</monitor>
+    <note x="445" y="567" backgroundDark="0" fontSize="11" width="433" markdown="false" height="36" textColorDark="-1" textColorLight="-16777216" backgroundLight="0">Warna agen. Hijau sudah adopsi, jingga bimbang, merah belum adopsi.</note>
+    <plot x="888" autoPlotX="true" yMax="100.0" autoPlotY="false" yAxis="persen UMKM" y="10" xMin="0.0" height="225" legend="false" xMax="180.0" yMin="0.0" width="330" xAxis="hari" display="Tingkat Adopsi">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="Adopsi" color="-10899396" legend="false">
+        <setup></setup>
+        <update>plot get-adoption-rate</update>
+      </pen>
+    </plot>
+    <plot x="888" autoPlotX="true" yMax="100.0" autoPlotY="true" yAxis="jumlah" y="243" xMin="0.0" height="225" legend="true" xMax="180.0" yMin="0.0" width="330" xAxis="hari" display="Status UMKM">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="Adopsi" color="-10899396" legend="true">
+        <setup></setup>
+        <update>plot count-adopted</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Bimbang" color="-955883" legend="true">
+        <setup></setup>
+        <update>plot count-bimbang</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Belum adopsi" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot count-belum-adopsi</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Sedang berhenti" color="-7500403" legend="true">
+        <setup></setup>
+        <update>plot count-keluar</update>
+      </pen>
+    </plot>
+    <plot x="888" autoPlotX="true" yMax="100.0" autoPlotY="false" yAxis="skor" y="476" xMin="0.0" height="225" legend="true" xMax="180.0" yMin="0.0" width="330" xAxis="hari" display="Rata-rata Persepsi">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="Kesiapan" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot get-avg-readiness</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Pengaruh sosial" color="-8630108" legend="true">
+        <setup></setup>
+        <update>plot get-avg-social-influence</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Manfaat" color="-14835848" legend="true">
+        <setup></setup>
+        <update>plot get-avg-benefit</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Biaya" color="-6459832" legend="true">
+        <setup></setup>
+        <update>plot get-avg-cost</update>
+      </pen>
+    </plot>
+    <input x="225" multiline="false" y="605" height="60" variable="seed" type="number" width="250">0.0</input>
+  </widgets>
+  <info>## APA INI
+
+Model ini mensimulasikan penyebaran adopsi marketplace di antara UMKM. Setiap agen berbentuk orang mewakili satu UMKM. UMKM bergerak acak, bertemu UMKM lain dalam radius tertentu, lalu saling memengaruhi. UMKM mengadopsi marketplace ketika nilai kelayakannya mencapai ambang pribadinya. Satu tick sama dengan satu hari.
+
+Skenario ketiga menambahkan tiga hal. Pertama, kenaikan biaya platform yang bertahan. Kedua, potongan biaya layanan untuk sebagian UMKM. Ketiga, aturan berhenti, yaitu UMKM berhenti memakai marketplace bila pengalamannya terus berada di bawah ambang.
+
+## CARA KERJA
+
+- Setiap UMKM memiliki kesiapan, pengaruh sosial, manfaat, biaya, dan skeptisisme dengan nilai 0 sampai 1, serta kelelahan adopsi yang bertambah setiap kali bertemu adopter.
+- Nilai kelayakan dihitung dari 0.30 kesiapan, 0.25 pengaruh sosial, dan 0.30 manfaat, lalu dikurangi 0.15 biaya. Hasilnya diperkecil oleh skeptisisme (paling banyak 40 persen) dan oleh kelelahan adopsi (0.15 per satuan).
+- Ambang pribadi sama dengan ambang dasar ditambah 0.3 kali skeptisisme. UMKM mengadopsi ketika nilai kelayakan mencapai ambang pribadinya.
+- Setiap hari UMKM bergerak acak, memilih satu tetangga dalam radius interaksi, lalu menyerap sebagian pengaruh sosial, manfaat, dan biaya tetangga itu.
+- Kenaikan biaya platform (`cost-shock`) ditambahkan ke biaya yang dirasakan mulai hari ke `shock-tick` dan bertahan. Potongan biaya layanan (`support-discount`) mengurangi kenaikan itu bagi sebagian UMKM yang terpilih acak (`eligible-share`) mulai hari ke `support-tick`.
+- Bila sakelar `exit-rule-on?` menyala, UMKM yang pengalamannya (nilai kelayakan tanpa kelelahan adopsi) berada di bawah ambang mengumpulkan ketidakpuasan sebesar `dissatisfaction-rate` per hari. Ketika ketidakpuasan mencapai `dissatisfaction-limit`, UMKM berhenti memakai marketplace. UMKM itu kembali bila pengalamannya pulih.
+
+## CARA MEMAKAI
+
+1. Atur penggeser lebih dulu karena nilai awal hanya dibaca saat setup.
+2. Tekan setup, lalu go. Tombol go sekali menjalankan satu hari. Simulasi berhenti sendiri setelah `max-ticks` hari.
+3. Warna agen. Hijau sudah mengadopsi, jingga bimbang, merah belum mengadopsi. Bimbang berarti belum mengadopsi tetapi nilai kelayakannya sudah mencapai 60 persen ambang pribadi.
+4. Untuk skenario pertama dan kedua, biarkan `cost-shock` 0, `support-discount` 0, dan sakelar `exit-rule-on?` mati. Dengan pengaturan itu hanya mekanisme skenario pertama dan kedua yang bekerja.
+5. Untuk skenario ketiga, isi `cost-shock` di atas 0 dan nyalakan `exit-rule-on?`. Isi `support-discount` di atas 0 bila ingin menguji potongan biaya.
+
+## KONDISI PENELITIAN
+
+Delapan eksperimen BehaviorSpace sudah tersimpan, satu untuk tiap kondisi. Buka menu Tools lalu BehaviorSpace dan pilih salah satunya. Setiap eksperimen mengisi seluruh penggeser, berjalan 180 tick dengan 20 ulangan, dan memakai nomor ulangan sebagai benih acak sehingga benih yang sama dipakai di semua kondisi. Pada setiap tick tercatat `adoption-rate`, `total-adopted`, `total-bimbang`, `total-belum-adopsi`, `total-keluar`, dan `exit-events`.
+
+Semua kondisi memakai `num-umkm` 100, `initial-adopter-pct` 10, `max-ticks` 180, `agent-speed` 0.5, `dissatisfaction-rate` 0.05, dan `dissatisfaction-limit` 1. Nilai lain tiap kondisi sebagai berikut.
+
+- 1A. `initial-readiness` 0.6, `initial-social-influence` 0.6, `initial-perceived-benefit` 0.7, `initial-perceived-cost` 0.3, `adoption-threshold` 0.6, `influence-rate` 0.5, `interaction-radius` 6
+- 1B. `initial-readiness` 0.6, `initial-social-influence` 0.6, `initial-perceived-benefit` 0.4, `initial-perceived-cost` 0.6, `adoption-threshold` 0.6, `influence-rate` 0.5, `interaction-radius` 6
+- 1C. `initial-readiness` 0.5, `initial-social-influence` 0.5, `initial-perceived-benefit` 0.5, `initial-perceived-cost` 0.5, `adoption-threshold` 0.8, `influence-rate` 0.5, `interaction-radius` 6
+- 2A. `initial-readiness` 0.6, `initial-social-influence` 0.4, `initial-perceived-benefit` 0.5, `initial-perceived-cost` 0.4, `adoption-threshold` 0.6, `influence-rate` 0.2, `interaction-radius` 1
+- 2B. `initial-readiness` 0.6, `initial-social-influence` 0.7, `initial-perceived-benefit` 0.5, `initial-perceived-cost` 0.4, `adoption-threshold` 0.6, `influence-rate` 0.5, `interaction-radius` 6
+- 2C. `initial-readiness` 0.6, `initial-social-influence` 0.9, `initial-perceived-benefit` 0.5, `initial-perceived-cost` 0.4, `adoption-threshold` 0.6, `influence-rate` 0.8, `interaction-radius` 6
+- 3A. `initial-readiness` 0.6, `initial-social-influence` 0.7, `initial-perceived-benefit` 0.6, `initial-perceived-cost` 0.3, `adoption-threshold` 0.6, `influence-rate` 0.5, `interaction-radius` 6, `cost-shock` 0.5 mulai hari ke 60, `support-discount` 0, `exit-rule-on?` menyala
+- 3B. `initial-readiness` 0.6, `initial-social-influence` 0.7, `initial-perceived-benefit` 0.6, `initial-perceived-cost` 0.3, `adoption-threshold` 0.6, `influence-rate` 0.5, `interaction-radius` 6, `cost-shock` 0.5 mulai hari ke 60, `support-discount` 0.5 untuk 50 persen UMKM mulai hari ke 120 (`eligible-share` 0.5), `exit-rule-on?` menyala
+
+## BERKAS LOG
+
+Berkas `simulasi_log.csv` ditulis hanya bila model dijalankan manual dengan tombol go, bukan lewat BehaviorSpace. Bila berkas lama masih ada di folder model, hapus atau ganti namanya sebelum menjalankan agar judul 33 kolom yang baru tertulis dengan benar.
+</info>
+  <turtleShapes>
+    <shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"></point>
+        <point x="40" y="250"></point>
+        <point x="150" y="205"></point>
+        <point x="260" y="250"></point>
+      </polygon>
+    </shape>
+    <shape name="airplane" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="135" y="15"></point>
+        <point x="120" y="60"></point>
+        <point x="120" y="105"></point>
+        <point x="15" y="165"></point>
+        <point x="15" y="195"></point>
+        <point x="120" y="180"></point>
+        <point x="135" y="240"></point>
+        <point x="105" y="270"></point>
+        <point x="120" y="285"></point>
+        <point x="150" y="270"></point>
+        <point x="180" y="285"></point>
+        <point x="210" y="270"></point>
+        <point x="165" y="240"></point>
+        <point x="180" y="180"></point>
+        <point x="285" y="195"></point>
+        <point x="285" y="165"></point>
+        <point x="180" y="105"></point>
+        <point x="180" y="60"></point>
+        <point x="165" y="15"></point>
+      </polygon>
+    </shape>
+    <shape name="arrow" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="0" y="150"></point>
+        <point x="105" y="150"></point>
+        <point x="105" y="293"></point>
+        <point x="195" y="293"></point>
+        <point x="195" y="150"></point>
+        <point x="300" y="150"></point>
+      </polygon>
+    </shape>
+    <shape name="box" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="285"></point>
+        <point x="285" y="225"></point>
+        <point x="285" y="75"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="135"></point>
+        <point x="15" y="75"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="75"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="75"></point>
+        <point x="15" y="225"></point>
+        <point x="150" y="285"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <line endX="150" startY="285" marked="false" color="255" endY="135" startX="150"></line>
+      <line endX="15" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+      <line endX="285" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+    </shape>
+    <shape name="bug" rotatable="true" editableColorIndex="0">
+      <circle x="96" y="182" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="110" y="127" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <circle x="110" y="75" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <line endX="80" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+      <line endX="220" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+    </shape>
+    <shape name="butterfly" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="209" y="199"></point>
+        <point x="225" y="225"></point>
+        <point x="225" y="255"></point>
+        <point x="195" y="270"></point>
+        <point x="165" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="89" y="198"></point>
+        <point x="75" y="225"></point>
+        <point x="75" y="255"></point>
+        <point x="105" y="270"></point>
+        <point x="135" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="139" y="148"></point>
+        <point x="100" y="105"></point>
+        <point x="55" y="90"></point>
+        <point x="25" y="90"></point>
+        <point x="10" y="105"></point>
+        <point x="10" y="135"></point>
+        <point x="25" y="180"></point>
+        <point x="40" y="195"></point>
+        <point x="85" y="194"></point>
+        <point x="139" y="163"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="162" y="150"></point>
+        <point x="200" y="105"></point>
+        <point x="245" y="90"></point>
+        <point x="275" y="90"></point>
+        <point x="290" y="105"></point>
+        <point x="290" y="135"></point>
+        <point x="275" y="180"></point>
+        <point x="260" y="195"></point>
+        <point x="215" y="195"></point>
+        <point x="162" y="165"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="135" y="225"></point>
+        <point x="120" y="150"></point>
+        <point x="135" y="120"></point>
+        <point x="150" y="105"></point>
+        <point x="165" y="120"></point>
+        <point x="180" y="150"></point>
+        <point x="165" y="225"></point>
+      </polygon>
+      <circle x="135" y="90" marked="false" color="255" diameter="30" filled="true"></circle>
+      <line endX="195" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+      <line endX="105" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+    </shape>
+    <shape name="car" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="300" y="180"></point>
+        <point x="279" y="164"></point>
+        <point x="261" y="144"></point>
+        <point x="240" y="135"></point>
+        <point x="226" y="132"></point>
+        <point x="213" y="106"></point>
+        <point x="203" y="84"></point>
+        <point x="185" y="63"></point>
+        <point x="159" y="50"></point>
+        <point x="135" y="50"></point>
+        <point x="75" y="60"></point>
+        <point x="0" y="150"></point>
+        <point x="0" y="165"></point>
+        <point x="0" y="225"></point>
+        <point x="300" y="225"></point>
+        <point x="300" y="180"></point>
+      </polygon>
+      <circle x="180" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <circle x="30" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="162" y="80"></point>
+        <point x="132" y="78"></point>
+        <point x="134" y="135"></point>
+        <point x="209" y="135"></point>
+        <point x="194" y="105"></point>
+        <point x="189" y="96"></point>
+        <point x="180" y="89"></point>
+      </polygon>
+      <circle x="47" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+      <circle x="195" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+    </shape>
+    <shape name="circle" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="circle 2" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+    </shape>
+    <shape name="cow" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="200" y="193"></point>
+        <point x="197" y="249"></point>
+        <point x="179" y="249"></point>
+        <point x="177" y="196"></point>
+        <point x="166" y="187"></point>
+        <point x="140" y="189"></point>
+        <point x="93" y="191"></point>
+        <point x="78" y="179"></point>
+        <point x="72" y="211"></point>
+        <point x="49" y="209"></point>
+        <point x="48" y="181"></point>
+        <point x="37" y="149"></point>
+        <point x="25" y="120"></point>
+        <point x="25" y="89"></point>
+        <point x="45" y="72"></point>
+        <point x="103" y="84"></point>
+        <point x="179" y="75"></point>
+        <point x="198" y="76"></point>
+        <point x="252" y="64"></point>
+        <point x="272" y="81"></point>
+        <point x="293" y="103"></point>
+        <point x="285" y="121"></point>
+        <point x="255" y="121"></point>
+        <point x="242" y="118"></point>
+        <point x="224" y="167"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="73" y="210"></point>
+        <point x="86" y="251"></point>
+        <point x="62" y="249"></point>
+        <point x="48" y="208"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="25" y="114"></point>
+        <point x="16" y="195"></point>
+        <point x="9" y="204"></point>
+        <point x="23" y="213"></point>
+        <point x="25" y="200"></point>
+        <point x="39" y="123"></point>
+      </polygon>
+    </shape>
+    <shape name="cylinder" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="dot" rotatable="false" editableColorIndex="0">
+      <circle x="90" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+    </shape>
+    <shape name="face happy" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="90" y="239"></point>
+        <point x="62" y="213"></point>
+        <point x="47" y="191"></point>
+        <point x="67" y="179"></point>
+        <point x="90" y="203"></point>
+        <point x="109" y="218"></point>
+        <point x="150" y="225"></point>
+        <point x="192" y="218"></point>
+        <point x="210" y="203"></point>
+        <point x="227" y="181"></point>
+        <point x="251" y="194"></point>
+        <point x="236" y="217"></point>
+        <point x="212" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="face neutral" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="7" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <rectangle endX="240" startY="195" marked="false" color="255" endY="225" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="face sad" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="168"></point>
+        <point x="90" y="184"></point>
+        <point x="62" y="210"></point>
+        <point x="47" y="232"></point>
+        <point x="67" y="244"></point>
+        <point x="90" y="220"></point>
+        <point x="109" y="205"></point>
+        <point x="150" y="198"></point>
+        <point x="192" y="205"></point>
+        <point x="210" y="220"></point>
+        <point x="227" y="242"></point>
+        <point x="251" y="229"></point>
+        <point x="236" y="206"></point>
+        <point x="212" y="183"></point>
+      </polygon>
+    </shape>
+    <shape name="fish" rotatable="false" editableColorIndex="0">
+      <polygon color="-1" filled="true" marked="false">
+        <point x="44" y="131"></point>
+        <point x="21" y="87"></point>
+        <point x="15" y="86"></point>
+        <point x="0" y="120"></point>
+        <point x="15" y="150"></point>
+        <point x="0" y="180"></point>
+        <point x="13" y="214"></point>
+        <point x="20" y="212"></point>
+        <point x="45" y="166"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="135" y="195"></point>
+        <point x="119" y="235"></point>
+        <point x="95" y="218"></point>
+        <point x="76" y="210"></point>
+        <point x="46" y="204"></point>
+        <point x="60" y="165"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="75" y="45"></point>
+        <point x="83" y="77"></point>
+        <point x="71" y="103"></point>
+        <point x="86" y="114"></point>
+        <point x="166" y="78"></point>
+        <point x="135" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="136"></point>
+        <point x="151" y="77"></point>
+        <point x="226" y="81"></point>
+        <point x="280" y="119"></point>
+        <point x="292" y="146"></point>
+        <point x="292" y="160"></point>
+        <point x="287" y="170"></point>
+        <point x="270" y="195"></point>
+        <point x="195" y="210"></point>
+        <point x="151" y="212"></point>
+        <point x="30" y="166"></point>
+      </polygon>
+      <circle x="215" y="106" marked="false" color="255" diameter="30" filled="true"></circle>
+    </shape>
+    <shape name="flag" rotatable="false" editableColorIndex="0">
+      <rectangle endX="75" startY="15" marked="true" color="-1920102913" endY="300" startX="60" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="90" y="150"></point>
+        <point x="270" y="90"></point>
+        <point x="90" y="30"></point>
+      </polygon>
+      <line endX="90" startY="135" marked="true" color="-1920102913" endY="135" startX="75"></line>
+      <line endX="90" startY="45" marked="true" color="-1920102913" endY="45" startX="75"></line>
+    </shape>
+    <shape name="flower" rotatable="false" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="135" y="120"></point>
+        <point x="165" y="165"></point>
+        <point x="180" y="210"></point>
+        <point x="180" y="240"></point>
+        <point x="150" y="300"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="240"></point>
+        <point x="195" y="195"></point>
+        <point x="165" y="135"></point>
+      </polygon>
+      <circle x="85" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="147" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="192" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="85" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="70" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="25" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="96" y="51" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="113" y="68" marked="false" color="255" diameter="74" filled="true"></circle>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="189" y="233"></point>
+        <point x="219" y="188"></point>
+        <point x="249" y="173"></point>
+        <point x="279" y="188"></point>
+        <point x="234" y="218"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="180" y="255"></point>
+        <point x="150" y="210"></point>
+        <point x="105" y="210"></point>
+        <point x="75" y="240"></point>
+        <point x="135" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="house" rotatable="false" editableColorIndex="0">
+      <rectangle endX="255" startY="120" marked="true" color="-1920102913" endY="285" startX="45" filled="true"></rectangle>
+      <rectangle endX="180" startY="210" marked="false" color="255" endY="285" startX="120" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="120"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+      <line endX="270" startY="120" marked="false" color="255" endY="120" startX="30"></line>
+    </shape>
+    <shape name="leaf" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="210"></point>
+        <point x="135" y="195"></point>
+        <point x="120" y="210"></point>
+        <point x="60" y="210"></point>
+        <point x="30" y="195"></point>
+        <point x="60" y="180"></point>
+        <point x="60" y="165"></point>
+        <point x="15" y="135"></point>
+        <point x="30" y="120"></point>
+        <point x="15" y="105"></point>
+        <point x="40" y="104"></point>
+        <point x="45" y="90"></point>
+        <point x="60" y="90"></point>
+        <point x="90" y="105"></point>
+        <point x="105" y="120"></point>
+        <point x="120" y="120"></point>
+        <point x="105" y="60"></point>
+        <point x="120" y="60"></point>
+        <point x="135" y="30"></point>
+        <point x="150" y="15"></point>
+        <point x="165" y="30"></point>
+        <point x="180" y="60"></point>
+        <point x="195" y="60"></point>
+        <point x="180" y="120"></point>
+        <point x="195" y="120"></point>
+        <point x="210" y="105"></point>
+        <point x="240" y="90"></point>
+        <point x="255" y="90"></point>
+        <point x="263" y="104"></point>
+        <point x="285" y="105"></point>
+        <point x="270" y="120"></point>
+        <point x="285" y="135"></point>
+        <point x="240" y="165"></point>
+        <point x="240" y="180"></point>
+        <point x="270" y="195"></point>
+        <point x="240" y="210"></point>
+        <point x="180" y="210"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="195"></point>
+        <point x="135" y="240"></point>
+        <point x="120" y="255"></point>
+        <point x="105" y="255"></point>
+        <point x="105" y="285"></point>
+        <point x="135" y="285"></point>
+        <point x="165" y="240"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+    </shape>
+    <shape name="line" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="300" startX="150"></line>
+    </shape>
+    <shape name="line half" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="150" startX="150"></line>
+    </shape>
+    <shape name="pentagon" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="15"></point>
+        <point x="15" y="120"></point>
+        <point x="60" y="285"></point>
+        <point x="240" y="285"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+    </shape>
+    <shape name="person" rotatable="false" editableColorIndex="0">
+      <circle x="110" y="5" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="120" y="195"></point>
+        <point x="90" y="285"></point>
+        <point x="105" y="300"></point>
+        <point x="135" y="300"></point>
+        <point x="150" y="225"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="300"></point>
+        <point x="210" y="285"></point>
+        <point x="180" y="195"></point>
+        <point x="195" y="90"></point>
+      </polygon>
+      <rectangle endX="172" startY="79" marked="true" color="-1920102913" endY="94" startX="127" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="90"></point>
+        <point x="240" y="150"></point>
+        <point x="225" y="180"></point>
+        <point x="165" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="60" y="150"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="105"></point>
+      </polygon>
+    </shape>
+    <shape name="plant" rotatable="false" editableColorIndex="0">
+      <rectangle endX="165" startY="90" marked="true" color="-1920102913" endY="300" startX="135" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="255"></point>
+        <point x="90" y="210"></point>
+        <point x="45" y="195"></point>
+        <point x="75" y="255"></point>
+        <point x="135" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="255"></point>
+        <point x="210" y="210"></point>
+        <point x="255" y="195"></point>
+        <point x="225" y="255"></point>
+        <point x="165" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="180"></point>
+        <point x="90" y="135"></point>
+        <point x="45" y="120"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="180"></point>
+        <point x="165" y="210"></point>
+        <point x="225" y="180"></point>
+        <point x="255" y="120"></point>
+        <point x="210" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="105"></point>
+        <point x="90" y="60"></point>
+        <point x="45" y="45"></point>
+        <point x="75" y="105"></point>
+        <point x="135" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="105"></point>
+        <point x="165" y="135"></point>
+        <point x="225" y="105"></point>
+        <point x="255" y="45"></point>
+        <point x="210" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="90"></point>
+        <point x="120" y="45"></point>
+        <point x="150" y="15"></point>
+        <point x="180" y="45"></point>
+        <point x="165" y="90"></point>
+      </polygon>
+    </shape>
+    <shape name="square" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+    </shape>
+    <shape name="square 2" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+      <rectangle endX="240" startY="60" marked="false" color="255" endY="240" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="star" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="151" y="1"></point>
+        <point x="185" y="108"></point>
+        <point x="298" y="108"></point>
+        <point x="207" y="175"></point>
+        <point x="242" y="282"></point>
+        <point x="151" y="216"></point>
+        <point x="59" y="282"></point>
+        <point x="94" y="175"></point>
+        <point x="3" y="108"></point>
+        <point x="116" y="108"></point>
+      </polygon>
+    </shape>
+    <shape name="target" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <circle x="60" y="60" marked="true" color="-1920102913" diameter="180" filled="true"></circle>
+      <circle x="90" y="90" marked="false" color="255" diameter="120" filled="true"></circle>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+    </shape>
+    <shape name="tree" rotatable="false" editableColorIndex="0">
+      <circle x="118" y="3" marked="true" color="-1920102913" diameter="94" filled="true"></circle>
+      <rectangle endX="180" startY="195" marked="false" color="-1653716737" endY="300" startX="120" filled="true"></rectangle>
+      <circle x="65" y="21" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="116" y="41" marked="true" color="-1920102913" diameter="127" filled="true"></circle>
+      <circle x="45" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+      <circle x="104" y="74" marked="true" color="-1920102913" diameter="152" filled="true"></circle>
+    </shape>
+    <shape name="triangle" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+    </shape>
+    <shape name="triangle 2" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="151" y="99"></point>
+        <point x="225" y="223"></point>
+        <point x="75" y="224"></point>
+      </polygon>
+    </shape>
+    <shape name="truck" rotatable="false" editableColorIndex="0">
+      <rectangle endX="195" startY="45" marked="true" color="-1920102913" endY="187" startX="4" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="296" y="193"></point>
+        <point x="296" y="150"></point>
+        <point x="259" y="134"></point>
+        <point x="244" y="104"></point>
+        <point x="208" y="104"></point>
+        <point x="207" y="194"></point>
+      </polygon>
+      <rectangle endX="195" startY="60" marked="false" color="-1" endY="105" startX="195" filled="true"></rectangle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="238" y="112"></point>
+        <point x="252" y="141"></point>
+        <point x="219" y="141"></point>
+        <point x="218" y="112"></point>
+      </polygon>
+      <circle x="234" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <rectangle endX="214" startY="185" marked="true" color="-1920102913" endY="194" startX="181" filled="true"></rectangle>
+      <circle x="144" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="144" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="234" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+    </shape>
+    <shape name="turtle" rotatable="true" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="215" y="204"></point>
+        <point x="240" y="233"></point>
+        <point x="246" y="254"></point>
+        <point x="228" y="266"></point>
+        <point x="215" y="252"></point>
+        <point x="193" y="210"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="195" y="90"></point>
+        <point x="225" y="75"></point>
+        <point x="245" y="75"></point>
+        <point x="260" y="89"></point>
+        <point x="269" y="108"></point>
+        <point x="261" y="124"></point>
+        <point x="240" y="105"></point>
+        <point x="225" y="105"></point>
+        <point x="210" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="105" y="90"></point>
+        <point x="75" y="75"></point>
+        <point x="55" y="75"></point>
+        <point x="40" y="89"></point>
+        <point x="31" y="108"></point>
+        <point x="39" y="124"></point>
+        <point x="60" y="105"></point>
+        <point x="75" y="105"></point>
+        <point x="90" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="132" y="85"></point>
+        <point x="134" y="64"></point>
+        <point x="107" y="51"></point>
+        <point x="108" y="17"></point>
+        <point x="150" y="2"></point>
+        <point x="192" y="18"></point>
+        <point x="192" y="52"></point>
+        <point x="169" y="65"></point>
+        <point x="172" y="87"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="85" y="204"></point>
+        <point x="60" y="233"></point>
+        <point x="54" y="254"></point>
+        <point x="72" y="266"></point>
+        <point x="85" y="252"></point>
+        <point x="107" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="119" y="75"></point>
+        <point x="179" y="75"></point>
+        <point x="209" y="101"></point>
+        <point x="224" y="135"></point>
+        <point x="220" y="225"></point>
+        <point x="175" y="261"></point>
+        <point x="128" y="261"></point>
+        <point x="81" y="224"></point>
+        <point x="74" y="135"></point>
+        <point x="88" y="99"></point>
+      </polygon>
+    </shape>
+    <shape name="wheel" rotatable="false" editableColorIndex="0">
+      <circle x="3" y="3" marked="true" color="-1920102913" diameter="294" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <line endX="150" startY="285" marked="true" color="-1920102913" endY="15" startX="150"></line>
+      <line endX="285" startY="150" marked="true" color="-1920102913" endY="150" startX="15"></line>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+      <line endX="79" startY="40" marked="true" color="-1920102913" endY="269" startX="216"></line>
+      <line endX="269" startY="84" marked="true" color="-1920102913" endY="221" startX="40"></line>
+      <line endX="269" startY="216" marked="true" color="-1920102913" endY="79" startX="40"></line>
+      <line endX="221" startY="40" marked="true" color="-1920102913" endY="269" startX="84"></line>
+    </shape>
+    <shape name="x" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="270" y="75"></point>
+        <point x="225" y="30"></point>
+        <point x="30" y="225"></point>
+        <point x="75" y="270"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="75"></point>
+        <point x="75" y="30"></point>
+        <point x="270" y="225"></point>
+        <point x="225" y="270"></point>
+      </polygon>
+    </shape>
+  </turtleShapes>
+  <linkShapes>
+    <shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"></dash>
+          <dash value="0.0"></dash>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <previewCommands>setup go</previewCommands>
+  <experiments>
+    <experiment name="Skenario 1A" repetitions="20" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>random-seed behaviorspace-run-number setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>adoption-rate</metric>
+        <metric>total-adopted</metric>
+        <metric>total-bimbang</metric>
+        <metric>total-belum-adopsi</metric>
+        <metric>total-keluar</metric>
+        <metric>exit-events</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="60"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="120"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="Skenario 1B" repetitions="20" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>random-seed behaviorspace-run-number setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>adoption-rate</metric>
+        <metric>total-adopted</metric>
+        <metric>total-bimbang</metric>
+        <metric>total-belum-adopsi</metric>
+        <metric>total-keluar</metric>
+        <metric>exit-events</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="60"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="120"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="Skenario 1C" repetitions="20" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>random-seed behaviorspace-run-number setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>adoption-rate</metric>
+        <metric>total-adopted</metric>
+        <metric>total-bimbang</metric>
+        <metric>total-belum-adopsi</metric>
+        <metric>total-keluar</metric>
+        <metric>exit-events</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="60"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="120"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="Skenario 2A" repetitions="20" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>random-seed behaviorspace-run-number setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>adoption-rate</metric>
+        <metric>total-adopted</metric>
+        <metric>total-bimbang</metric>
+        <metric>total-belum-adopsi</metric>
+        <metric>total-keluar</metric>
+        <metric>exit-events</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="60"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="120"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="Skenario 2B" repetitions="20" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>random-seed behaviorspace-run-number setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>adoption-rate</metric>
+        <metric>total-adopted</metric>
+        <metric>total-bimbang</metric>
+        <metric>total-belum-adopsi</metric>
+        <metric>total-keluar</metric>
+        <metric>exit-events</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="60"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="120"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="Skenario 2C" repetitions="20" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>random-seed behaviorspace-run-number setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>adoption-rate</metric>
+        <metric>total-adopted</metric>
+        <metric>total-bimbang</metric>
+        <metric>total-belum-adopsi</metric>
+        <metric>total-keluar</metric>
+        <metric>exit-events</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="60"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="120"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="Skenario 3A" repetitions="20" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>random-seed behaviorspace-run-number setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>adoption-rate</metric>
+        <metric>total-adopted</metric>
+        <metric>total-bimbang</metric>
+        <metric>total-belum-adopsi</metric>
+        <metric>total-keluar</metric>
+        <metric>exit-events</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="60"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="120"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="Skenario 3B" repetitions="20" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>random-seed behaviorspace-run-number setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>adoption-rate</metric>
+        <metric>total-adopted</metric>
+        <metric>total-bimbang</metric>
+        <metric>total-belum-adopsi</metric>
+        <metric>total-keluar</metric>
+        <metric>exit-events</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="60"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="120"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="1a" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>avg-benefit</metric>
+        <metric>avg-cost</metric>
+        <metric><![CDATA[reduce word map [t -> [ifelse-value adopted? ["A"] [ifelse-value exited? ["X"] [ifelse-value adoption-score >= personal-threshold * 0.6 ["B"] ["N"]]]] of t] sort turtles]]></metric>
+        <metric><![CDATA[ifelse-value member? ticks [0 1 60 61 79 80 120 121 180] [map [t -> [(list precision skepticism 3 precision personal-threshold 3 precision adoption-fatigue 3 interaction-count precision adoption-score 3 precision experience-score 3 eligible? exited?)] of t] sort turtles] [""]]]></metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="seed">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+          <value value="6"></value>
+          <value value="7"></value>
+          <value value="8"></value>
+          <value value="9"></value>
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="1b" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>avg-benefit</metric>
+        <metric>avg-cost</metric>
+        <metric><![CDATA[reduce word map [t -> [ifelse-value adopted? ["A"] [ifelse-value exited? ["X"] [ifelse-value adoption-score >= personal-threshold * 0.6 ["B"] ["N"]]]] of t] sort turtles]]></metric>
+        <metric><![CDATA[ifelse-value member? ticks [0 1 60 61 79 80 120 121 180] [map [t -> [(list precision skepticism 3 precision personal-threshold 3 precision adoption-fatigue 3 interaction-count precision adoption-score 3 precision experience-score 3 eligible? exited?)] of t] sort turtles] [""]]]></metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="seed">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+          <value value="6"></value>
+          <value value="7"></value>
+          <value value="8"></value>
+          <value value="9"></value>
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="1c" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>avg-benefit</metric>
+        <metric>avg-cost</metric>
+        <metric><![CDATA[reduce word map [t -> [ifelse-value adopted? ["A"] [ifelse-value exited? ["X"] [ifelse-value adoption-score >= personal-threshold * 0.6 ["B"] ["N"]]]] of t] sort turtles]]></metric>
+        <metric><![CDATA[ifelse-value member? ticks [0 1 60 61 79 80 120 121 180] [map [t -> [(list precision skepticism 3 precision personal-threshold 3 precision adoption-fatigue 3 interaction-count precision adoption-score 3 precision experience-score 3 eligible? exited?)] of t] sort turtles] [""]]]></metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="seed">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+          <value value="6"></value>
+          <value value="7"></value>
+          <value value="8"></value>
+          <value value="9"></value>
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="2a" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>avg-benefit</metric>
+        <metric>avg-cost</metric>
+        <metric><![CDATA[reduce word map [t -> [ifelse-value adopted? ["A"] [ifelse-value exited? ["X"] [ifelse-value adoption-score >= personal-threshold * 0.6 ["B"] ["N"]]]] of t] sort turtles]]></metric>
+        <metric><![CDATA[ifelse-value member? ticks [0 1 60 61 79 80 120 121 180] [map [t -> [(list precision skepticism 3 precision personal-threshold 3 precision adoption-fatigue 3 interaction-count precision adoption-score 3 precision experience-score 3 eligible? exited?)] of t] sort turtles] [""]]]></metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="seed">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+          <value value="6"></value>
+          <value value="7"></value>
+          <value value="8"></value>
+          <value value="9"></value>
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="2b" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>avg-benefit</metric>
+        <metric>avg-cost</metric>
+        <metric><![CDATA[reduce word map [t -> [ifelse-value adopted? ["A"] [ifelse-value exited? ["X"] [ifelse-value adoption-score >= personal-threshold * 0.6 ["B"] ["N"]]]] of t] sort turtles]]></metric>
+        <metric><![CDATA[ifelse-value member? ticks [0 1 60 61 79 80 120 121 180] [map [t -> [(list precision skepticism 3 precision personal-threshold 3 precision adoption-fatigue 3 interaction-count precision adoption-score 3 precision experience-score 3 eligible? exited?)] of t] sort turtles] [""]]]></metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="seed">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+          <value value="6"></value>
+          <value value="7"></value>
+          <value value="8"></value>
+          <value value="9"></value>
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="2c" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>avg-benefit</metric>
+        <metric>avg-cost</metric>
+        <metric><![CDATA[reduce word map [t -> [ifelse-value adopted? ["A"] [ifelse-value exited? ["X"] [ifelse-value adoption-score >= personal-threshold * 0.6 ["B"] ["N"]]]] of t] sort turtles]]></metric>
+        <metric><![CDATA[ifelse-value member? ticks [0 1 60 61 79 80 120 121 180] [map [t -> [(list precision skepticism 3 precision personal-threshold 3 precision adoption-fatigue 3 interaction-count precision adoption-score 3 precision experience-score 3 eligible? exited?)] of t] sort turtles] [""]]]></metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="seed">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+          <value value="6"></value>
+          <value value="7"></value>
+          <value value="8"></value>
+          <value value="9"></value>
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="3a" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>avg-benefit</metric>
+        <metric>avg-cost</metric>
+        <metric><![CDATA[reduce word map [t -> [ifelse-value adopted? ["A"] [ifelse-value exited? ["X"] [ifelse-value adoption-score >= personal-threshold * 0.6 ["B"] ["N"]]]] of t] sort turtles]]></metric>
+        <metric><![CDATA[ifelse-value member? ticks [0 1 60 61 79 80 120 121 180] [map [t -> [(list precision skepticism 3 precision personal-threshold 3 precision adoption-fatigue 3 interaction-count precision adoption-score 3 precision experience-score 3 eligible? exited?)] of t] sort turtles] [""]]]></metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="seed">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+          <value value="6"></value>
+          <value value="7"></value>
+          <value value="8"></value>
+          <value value="9"></value>
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="60"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="1"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="3b" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="180">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>avg-benefit</metric>
+        <metric>avg-cost</metric>
+        <metric><![CDATA[reduce word map [t -> [ifelse-value adopted? ["A"] [ifelse-value exited? ["X"] [ifelse-value adoption-score >= personal-threshold * 0.6 ["B"] ["N"]]]] of t] sort turtles]]></metric>
+        <metric><![CDATA[ifelse-value member? ticks [0 1 60 61 79 80 120 121 180] [map [t -> [(list precision skepticism 3 precision personal-threshold 3 precision adoption-fatigue 3 interaction-count precision adoption-score 3 precision experience-score 3 eligible? exited?)] of t] sort turtles] [""]]]></metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="seed">
+          <value value="1"></value>
+          <value value="2"></value>
+          <value value="3"></value>
+          <value value="4"></value>
+          <value value="5"></value>
+          <value value="6"></value>
+          <value value="7"></value>
+          <value value="8"></value>
+          <value value="9"></value>
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-umkm">
+          <value value="100"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-adopter-pct">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="max-ticks">
+          <value value="180"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="agent-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-readiness">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-social-influence">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-benefit">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-perceived-cost">
+          <value value="0.3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="adoption-threshold">
+          <value value="0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="influence-rate">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="interaction-radius">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cost-shock">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="shock-tick">
+          <value value="60"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-discount">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="support-tick">
+          <value value="120"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="eligible-share">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="exit-rule-on?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="dissatisfaction-limit">
+          <value value="1"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+  </experiments>
+</model>
